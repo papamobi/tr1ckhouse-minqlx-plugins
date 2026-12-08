@@ -87,13 +87,15 @@ class tr1ckhouse_roster(minqlx.Plugin):
 
         self._stop = threading.Event()
         # Debounce state: event-driven publishes (from team_switch, round_end, etc.)
-        # are throttled so a burst of hot-hook events (e.g. during a shuffle/rebalance
-        # or in rapid-fire round_end sequences) collapses into a single publish.
-        # The heartbeat is unaffected and still fires on its own interval, so any
-        # events that get suppressed here get picked up within one heartbeat cycle.
+        # are throttled to at most one per debounce window. A burst of events
+        # (map load, shuffle, everyone joining teams after warmup) collapses into
+        # one immediate publish plus one trailing publish at the end of the
+        # window, so the final state always goes out instead of waiting for the
+        # next heartbeat.
         self._last_publish_monotonic = 0.0
         self._publish_debounce_seconds = 2.0
         self._publish_lock = threading.Lock()
+        self._trailing_pending = False
 
         self._start_heartbeat()
 
@@ -118,14 +120,32 @@ class tr1ckhouse_roster(minqlx.Plugin):
         delayed()
 
     def _publish_debounced(self):
-        """Publish immediately if it's been >= debounce interval since the last
-        publish; otherwise skip. The heartbeat is unaffected and will publish
-        on its own schedule regardless."""
+        """Publish now if the debounce window has passed. Otherwise schedule a
+        single trailing publish for the end of the window (at most one pending),
+        so events inside the window are never lost. Never more than one
+        event-driven publish per window."""
         now = time.monotonic()
         with self._publish_lock:
-            if now - self._last_publish_monotonic < self._publish_debounce_seconds:
+            wait = self._publish_debounce_seconds - (now - self._last_publish_monotonic)
+            if wait > 0:
+                if not self._trailing_pending:
+                    self._trailing_pending = True
+                    timer = threading.Timer(wait, self._publish_trailing)
+                    timer.daemon = True
+                    timer.start()
                 return
             self._last_publish_monotonic = now
+        self.publish()
+
+    def _publish_trailing(self):
+        """Timer thread: publish the state as it is at the end of the window.
+        publish() is @next_frame, so the snapshot is still built on the game
+        thread. Skipped if the plugin was unloaded meanwhile."""
+        with self._publish_lock:
+            self._trailing_pending = False
+            if self._stop.is_set():
+                return
+            self._last_publish_monotonic = time.monotonic()
         self.publish()
 
     def on_unload(self, plugin):
